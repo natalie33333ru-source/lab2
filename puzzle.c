@@ -135,9 +135,10 @@ static int search(state_t *s, int k, unsigned used, long long sum)
         sum + s->pos[k] * dmin + s->neg[k] * dmax > 0)
         return 0;
     const long long c = s->coef[k];
-    for (int d = s->nonzero[k]; d < 10; ++d) {
-        if (used & (1u << d))
-            continue;
+    unsigned cand = free_d & ~(unsigned)s->nonzero[k];   /* свободные цифры, без 0 для ведущих букв */
+    while (cand) {
+        int d = __builtin_ctz(cand);                     /* наименьшая цифра-кандидат */
+        cand &= cand - 1;                                /* убрать её из кандидатов */
         s->digit[k] = d;
         if (search(s, k + 1, used | (1u << d), sum + c * d))
             return 1;
