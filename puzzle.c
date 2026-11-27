@@ -133,21 +133,50 @@ typedef struct {
 } state_t;
 
 /* k — номер буквы, used — маска занятых цифр, sum — частичная сумма */
+
+/* Номер младшего единичного бита (x != 0): ARM64 — rbit + clz. */
+static inline unsigned lowest_bit(unsigned x)
+{
+#if defined(__aarch64__)
+    unsigned r;
+    __asm__("rbit %w0, %w1\n\t"      /* развернуть биты: младший становится старшим */
+            "clz  %w0, %w0"          /* нули слева = нули справа у исходного */
+            : "=r"(r) : "r"(x));
+    return r;
+#else
+    return (unsigned)__builtin_ctz(x);
+#endif
+}
+
+/* Номер старшего единичного бита (x != 0): ARM64 — clz + eor. */
+static inline unsigned highest_bit(unsigned x)
+{
+#if defined(__aarch64__)
+    unsigned r;
+    __asm__("clz %w0, %w1\n\t"       /* нули слева, от 0 до 31 */
+            "eor %w0, %w0, #31"      /* 31 - n == 31 xor n: одна команда вместо двух */
+            : "=r"(r) : "r"(x));
+    return r;
+#else
+    return 31u - (unsigned)__builtin_clz(x);
+#endif
+}
+
 static int search(state_t *s, int k, unsigned used, long long sum)
 {
     if (k == s->n)
         return sum == 0;
     const level_t *L = &s->lv[k];                    /* данные уровня — одним блоком */
     unsigned free_d = ~used & 0x3FFu;                /* свободные цифры */
-    long long dmin = __builtin_ctz(free_d);          /* младший единичный бит */
-    long long dmax = 31 - __builtin_clz(free_d);     /* старший единичный бит */
+    long long dmin = lowest_bit(free_d);             /* младший единичный бит */
+    long long dmax = highest_bit(free_d);      /* старший единичный бит */
     if (sum + L->pos * dmax + L->neg * dmin < 0 ||
         sum + L->pos * dmin + L->neg * dmax > 0)
         return 0;
     const long long c = L->coef;
     unsigned cand = free_d & ~L->nonzero;            /* свободные цифры, без 0 для ведущих букв */
     while (cand) {
-        int d = __builtin_ctz(cand);                 /* наименьшая цифра-кандидат */
+        int d = (int)lowest_bit(cand);               /* наименьшая цифра-кандидат */
         cand &= cand - 1;                            /* убрать её из кандидатов */
         s->digit[k] = d;
         if (search(s, k + 1, used | (1u << d), sum + c * d))
@@ -155,7 +184,6 @@ static int search(state_t *s, int k, unsigned used, long long sum)
     }
     return 0;
 }
-/* Считает веса букв и признаки «не ноль» — один раз, до перебора. */
 /* Считает веса букв и признаки «не ноль» — один раз, до перебора. */
 static void prepare(const puzzle_t *p, state_t *s)
 {
