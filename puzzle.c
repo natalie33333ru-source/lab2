@@ -8,6 +8,7 @@
 #define MAX_WORDS    (MAX_ADDENDS + 1)
 #define MAX_WORD_LEN 18            /* чтобы число поместилось в long long */
 #define MAX_LETTERS  10
+#define CACHE_LINE 128
 
 // 1. РАЗБОР РЕБУСА, ВЫВОД И ПРОВЕРКА ОТВЕТА
 typedef struct {
@@ -113,14 +114,22 @@ static int puzzle_verify(const char *text, const char *answer)
 }
 
 //2. РЕШАТЕЛЬ
+
+#define CACHE_LINE 128
+
+/* Всё, что search читает на уровне k, лежит подряд: 32 байта. */
 typedef struct {
-    int       n;                       /* количество разных букв */
-    long long coef[MAX_LETTERS];       /* вес k-й буквы */
-    int       nonzero[MAX_LETTERS];    /* 1, если буква не может быть нулём */
-    int       digit[MAX_LETTERS];      /* цифра k-й буквы */
-    long long pos[MAX_LETTERS + 1];    /* сумма c j > 0 по j >= k */
-    long long neg[MAX_LETTERS + 1];    /* сумма c j < 0 по j >= k */
-    int       letter[MAX_LETTERS];     /* какая буква стоит k-й в переборе */
+    long long coef;                    /* вес буквы этого уровня */
+    long long pos;                     /* сумма c_j > 0 по j >= k */
+    long long neg;                     /* сумма c_j < 0 по j >= k */
+    unsigned  nonzero;                 /* 1, если буква не может быть нулём */
+    int       letter;                  /* номер буквы в puzzle_t.letters */
+} level_t;
+
+typedef struct {
+    _Alignas(CACHE_LINE) level_t lv[MAX_LETTERS + 1];  /* lv[n]: pos = neg = 0 */
+    int n;                             /* количество разных букв */
+    int digit[MAX_LETTERS];            /* цифра k-й буквы */
 } state_t;
 
 /* k — номер буквы, used — маска занятых цифр, sum — частичная сумма */
@@ -128,56 +137,54 @@ static int search(state_t *s, int k, unsigned used, long long sum)
 {
     if (k == s->n)
         return sum == 0;
+    const level_t *L = &s->lv[k];                    /* данные уровня — одним блоком */
     unsigned free_d = ~used & 0x3FFu;                /* свободные цифры */
     long long dmin = __builtin_ctz(free_d);          /* младший единичный бит */
     long long dmax = 31 - __builtin_clz(free_d);     /* старший единичный бит */
-    if (sum + s->pos[k] * dmax + s->neg[k] * dmin < 0 ||
-        sum + s->pos[k] * dmin + s->neg[k] * dmax > 0)
+    if (sum + L->pos * dmax + L->neg * dmin < 0 ||
+        sum + L->pos * dmin + L->neg * dmax > 0)
         return 0;
-    const long long c = s->coef[k];
-    unsigned cand = free_d & ~(unsigned)s->nonzero[k];   /* свободные цифры, без 0 для ведущих букв */
+    const long long c = L->coef;
+    unsigned cand = free_d & ~L->nonzero;            /* свободные цифры, без 0 для ведущих букв */
     while (cand) {
-        int d = __builtin_ctz(cand);                     /* наименьшая цифра-кандидат */
-        cand &= cand - 1;                                /* убрать её из кандидатов */
+        int d = __builtin_ctz(cand);                 /* наименьшая цифра-кандидат */
+        cand &= cand - 1;                            /* убрать её из кандидатов */
         s->digit[k] = d;
         if (search(s, k + 1, used | (1u << d), sum + c * d))
             return 1;
     }
     return 0;
 }
-
+/* Считает веса букв и признаки «не ноль» — один раз, до перебора. */
 /* Считает веса букв и признаки «не ноль» — один раз, до перебора. */
 static void prepare(const puzzle_t *p, state_t *s)
 {
     int index[26];                     /* буква -> её номер k */
-    for (int k = 0; k < p->n_letters; ++k)
+    for (int k = 0; k < p->n_letters; ++k) {
         index[p->letters[k] - 'A'] = k;
+        s->lv[k].letter = k;
+    }
     s->n = p->n_letters;
     for (int w = 0; w <= p->n_addends; ++w) {
         long long place = 1, sign = (w < p->n_addends) ? 1 : -1;
         for (int i = p->len[w] - 1; i >= 0; --i, place *= 10)
-            s->coef[index[p->words[w][i] - 'A']] += sign * place;
+            s->lv[index[p->words[w][i] - 'A']].coef += sign * place;
         if (p->len[w] > 1)
-            s->nonzero[index[p->words[w][0] - 'A']] = 1;
+            s->lv[index[p->words[w][0] - 'A']].nonzero = 1;
     }
-    for (int k = 0; k < s->n; ++k)
-        s->letter[k] = k;
-    for (int i = 1; i < s->n; ++i) {
-        long long c = s->coef[i];
-        int nz = s->nonzero[i], L = s->letter[i], j = i - 1;
-        while (j >= 0 && llabs(s->coef[j]) < llabs(c)) {
-            s->coef[j + 1] = s->coef[j];
-            s->nonzero[j + 1] = s->nonzero[j];
-            s->letter[j + 1] = s->letter[j];
+    for (int i = 1; i < s->n; ++i) {   /* сортировка вставками по |c|: уровни переставляются целиком */
+        level_t cur = s->lv[i];
+        int j = i - 1;
+        while (j >= 0 && llabs(s->lv[j].coef) < llabs(cur.coef)) {
+            s->lv[j + 1] = s->lv[j];
             --j;
         }
-        s->coef[j + 1] = c;
-        s->nonzero[j + 1] = nz;
-        s->letter[j + 1] = L;
+        s->lv[j + 1] = cur;
     }
     for (int k = s->n - 1; k >= 0; --k) {
-        s->pos[k] = s->pos[k + 1] + (s->coef[k] > 0 ? s->coef[k] : 0);
-        s->neg[k] = s->neg[k + 1] + (s->coef[k] < 0 ? s->coef[k] : 0);
+        long long c = s->lv[k].coef;
+        s->lv[k].pos = s->lv[k + 1].pos + (c > 0 ? c : 0);
+        s->lv[k].neg = s->lv[k + 1].neg + (c < 0 ? c : 0);
     }
 }
 
@@ -192,7 +199,7 @@ int solve(const char *text, char *out, size_t outsz)
         return 0;
     int digit_of[26] = {0};
     for (int k = 0; k < s.n; ++k)
-        digit_of[p.letters[s.letter[k]] - 'A'] = s.digit[k];
+        digit_of[p.letters[s.lv[k].letter] - 'A'] = s.digit[k];
     puzzle_format(&p, digit_of, out, outsz);
     return 1;
 }
